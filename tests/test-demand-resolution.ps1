@@ -68,8 +68,10 @@ function Check {
     $results.Add([pscustomobject]@{ Case = $Case; Expected = $Expected; Actual = $Actual; Status = if ($Expected -eq $Actual) { 'PASS' } else { 'FAIL' } })
 }
 function Invoke-Hook {
-    param([string]$Script, [string]$Sid)
-    $json = (@{ session_id = $Sid; reason = 'prompt_input_exit' } | ConvertTo-Json -Compress)
+    param([string]$Script, [string]$Sid, [string]$Prompt)
+    $payload = @{ session_id = $Sid; reason = 'prompt_input_exit' }
+    if ($Prompt) { $payload.prompt = $Prompt }
+    $json = ($payload | ConvertTo-Json -Compress)
     $eap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
@@ -642,6 +644,148 @@ $env:WORKLOG_BRANCH = 'main'
 Invoke-Hook 'hook_session_log.ps1' 'sid33' | Out-Null
 Check 'C33 exact case commits'        'True' ([string](((Invoke-Git -C $sandbox rev-parse HEAD) -join '') -ne $head33))
 $env:WORKLOG_BRANCH = $null
+
+# ---------------------------------------------------------------------------
+# C34: the first message names the demand (fallback 1.7). Known-bad case: a session opened without
+#      open-parallel.ps1 (no token) whose first message says "Demand PROJ-7001" still came up on the
+#      resume point. Upstream this put a day's hours on the wrong demand. The positive checks are
+#      paired with the cases where the chain must stay as it was: two demands named, a ticket with
+#      no folder, no ticket at all, and the stronger signals (own demand file, reservation token)
+#      that must keep winning over the message. The "ISO-8601 / UTF-8" case is the control for the
+#      adaptation: the generic ticket shape matches those words too, and they must not turn a
+#      one-demand message into a "two tickets" one.
+# ---------------------------------------------------------------------------
+New-Item -ItemType Directory -Force -Path "$sandbox\worklogs\PROJ-7001", "$sandbox\worklogs\PROJ-7002" | Out-Null
+Set-Content "$sandbox\worklogs\PROJ-7001\CONTEXT.md" "# Demand PROJ-7001 - Test demand 7001" -Encoding utf8
+Set-Content "$sandbox\worklogs\PROJ-7002\CONTEXT.md" "# Demand PROJ-7002 - Test demand 7002" -Encoding utf8
+function Reset-State34 {
+    Remove-Item "$sandTmp\claude_*" -Force -EA SilentlyContinue
+    Set-ActiveDemands -Path $activeFile -Tickets @()
+    Set-Content $lastFile 'PROJ-AAAA' -Encoding utf8
+}
+function Get-Injected {
+    param([string]$Out)
+    if ($Out -match 'ACTIVE DEMAND: (PROJ-\w+)') { return $Matches[1] }
+    return '<stand-by>'
+}
+
+Reset-State34
+$out34 = Invoke-Hook 'hook_context_inject.ps1' 'sid34a' 'Demand PROJ-7001, the reporting leg. Read its CONTEXT.md'
+Check 'C34 one demand named wins over the resume point' 'PROJ-7001' (Get-Injected $out34)
+Check 'C34 the context says where the demand came from' 'True' ([string]($out34 -like '*resolved from the first message*'))
+Reset-State34
+Check 'C34 two demands named: normal chain'    'PROJ-AAAA' (Get-Injected (Invoke-Hook 'hook_context_inject.ps1' 'sid34b' 'compare PROJ-7001 with PROJ-7002'))
+Reset-State34
+Check 'C34 same demand twice counts as one'    'PROJ-7001' (Get-Injected (Invoke-Hook 'hook_context_inject.ps1' 'sid34c' 'PROJ-7001: resume. see PROJ-7001/CONTEXT.md'))
+Reset-State34
+Check 'C34 ticket with no folder: normal chain' 'PROJ-AAAA' (Get-Injected (Invoke-Hook 'hook_context_inject.ps1' 'sid34d' 'Demand PROJ-9999'))
+Reset-State34
+Check 'C34 no ticket: normal chain'            'PROJ-AAAA' (Get-Injected (Invoke-Hook 'hook_context_inject.ps1' 'sid34e' 'good morning, let us continue'))
+Reset-State34
+Check 'C34 ticket-shaped words do not count'   'PROJ-7001' (Get-Injected (Invoke-Hook 'hook_context_inject.ps1' 'sid34f' 'PROJ-7001: dates in ISO-8601, files in UTF-8'))
+Reset-State34
+Check 'C34 lowercase lands on the folder name' 'PROJ-7001' (Get-Injected (Invoke-Hook 'hook_context_inject.ps1' 'sid34g' 'demand proj-7001 please'))
+
+Reset-State34
+Set-Content "$sandTmp\claude_demand_sidOther34.txt" "PROJ-7001`n0`n" -Encoding utf8
+New-Item -ItemType File -Path "$sandTmp\claude_active_sidOther34.flag" -Force | Out-Null
+$out34h = Invoke-Hook 'hook_context_inject.ps1' 'sid34h' 'Demand PROJ-7001'
+Check 'C34 named demand live elsewhere: delivered anyway' 'PROJ-7001' (Get-Injected $out34h)
+Check 'C34 ... and the conflict is reported'  'True' ([string]($out34h -like '*already open in another session*'))
+
+Reset-State34
+Set-Content "$sandTmp\claude_demand_sid34i.txt" "PROJ-AAAA`n0`n" -Encoding utf8
+Check 'C34 own demand file wins over the message' 'PROJ-AAAA' (Get-Injected (Invoke-Hook 'hook_context_inject.ps1' 'sid34i' 'Demand PROJ-7001'))
+
+Reset-State34
+$tok34 = [guid]::NewGuid().ToString()
+Set-Content "$sandTmp\claude_reserva_$tok34.txt" 'PROJ-BBBB' -Encoding utf8
+$env:WORKLOG_DEMAND_TOKEN = $tok34
+$out34j = Invoke-Hook 'hook_context_inject.ps1' 'sid34j' 'Demand PROJ-7001'
+$env:WORKLOG_DEMAND_TOKEN = $null
+Check 'C34 reservation token wins over the message' 'PROJ-BBBB' (Get-Injected $out34j)
+
+# ---------------------------------------------------------------------------
+# C35-C39: one sync path (Sync-Worklog) for the Stop hook, the inject hook and new-demand.ps1, now
+#      against a real bare remote. Every case before this one runs with NO remote, so pull/push fail
+#      there and only the local effect is measured.
+#      C35 -- new-demand.ps1 with another session's uncommitted edit in the shared working tree.
+#             Known-bad: it pulled BEFORE committing, `pull --rebase` refused to start over the
+#             unstaged change, and the new demand never reached the remote.
+#      C36 -- the inject hook's sync commits instead of stashing. Known-bad: `--autostash` took the
+#             other session's edit off the disk during the pull and put it back uncommitted. The
+#             edit must still be on disk (control) AND on the remote, with a clean tree.
+#      C37 -- a REAL conflict: the rebase is aborted (never left stuck), the local commit survives,
+#             and the alert is written naming the file; the alert hook then shows it on any message.
+#      C38 -- the first successful push clears the alert, and with no alert the hook says nothing.
+#      C39 -- control: a rebase that never started (unreachable remote) is transient and must NOT
+#             raise the alert, or every network hiccup would become "resolve this with the user".
+# ---------------------------------------------------------------------------
+$remote    = "${sandbox}_remote.git"
+$other     = "${sandbox}_other"
+$alertFile = "$sandTmp\claude_worklog_sync_alert.txt"
+foreach ($d in @($remote, $other)) { if (Test-Path $d) { Remove-Item $d -Recurse -Force } }
+Invoke-Git init -q --bare $remote | Out-Null
+Invoke-Git -C $remote symbolic-ref HEAD refs/heads/main | Out-Null
+Invoke-Git -C $sandbox remote add origin $remote | Out-Null
+Invoke-Git -C $sandbox add -A | Out-Null
+Invoke-Git -C $sandbox commit -qm "before the remote" | Out-Null
+Invoke-Git -C $sandbox push -q -u origin main | Out-Null
+Invoke-Git clone -q $remote $other | Out-Null
+Invoke-Git -C $other config user.email "other@local" | Out-Null
+Invoke-Git -C $other config user.name "other" | Out-Null
+
+Remove-Item "$sandTmp\claude_*" -Force -EA SilentlyContinue
+Add-Content "$sandbox\worklogs\PROJ-AAAA\CONTEXT.md" "edit35 by another session" -Encoding utf8
+$eap35 = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+& powershell.exe -NoProfile -NonInteractive -File "$real\scripts\new-demand.ps1" -ticket 'PROJ-3500' -name 'Sync test' 2>&1 | Out-Null
+$ErrorActionPreference = $eap35
+$remoteLog35 = (Invoke-Git -C $remote log --pretty=%s main) -join "`n"
+Check 'C35 new demand reached the remote' 'True' ([string]($remoteLog35 -like '*demand: PROJ-3500*'))
+
+Remove-Item "$sandTmp\claude_*" -Force -EA SilentlyContinue
+Add-Content "$sandbox\worklogs\PROJ-AAAA\CONTEXT.md" "edit36 by another session" -Encoding utf8
+Set-Content $lastFile 'PROJ-AAAA' -Encoding utf8
+Invoke-Hook 'hook_context_inject.ps1' 'sid36' | Out-Null
+Check 'C36 the edit is still on disk'   'True' ([string]((Get-Content "$sandbox\worklogs\PROJ-AAAA\CONTEXT.md" -Raw) -like '*edit36*'))
+# Only this file: the sandbox has no .gitignore, so the state files the hook writes AFTER the sync
+# (active_demands.txt) show up as dirty and say nothing about the stash.
+Check 'C36 the edit was committed'      ''     ((Invoke-Git -C $sandbox status --porcelain -- worklogs/PROJ-AAAA/CONTEXT.md) -join ' ')
+Check 'C36 the edit reached the remote' 'True' ([string](((Invoke-Git -C $remote show main:worklogs/PROJ-AAAA/CONTEXT.md) -join "`n") -like '*edit36*'))
+
+Remove-Item "$sandTmp\claude_*" -Force -EA SilentlyContinue
+Invoke-Git -C $other pull -q origin main | Out-Null
+Set-Content "$other\shared37.txt" "theirs" -Encoding utf8
+Invoke-Git -C $other add -A | Out-Null
+Invoke-Git -C $other commit -qm "teammate edits shared37" | Out-Null
+Invoke-Git -C $other push -q origin main | Out-Null
+Set-Content "$sandbox\shared37.txt" "ours" -Encoding utf8
+Set-Content "$sandTmp\claude_demand_sid37.txt" "PROJ-AAAA`n0`n" -Encoding utf8
+Invoke-Hook 'hook_session_log.ps1' 'sid37' | Out-Null
+Check 'C37 no rebase left stuck' 'False' ([string]((Test-Path "$sandbox\.git\rebase-merge") -or (Test-Path "$sandbox\.git\rebase-apply")))
+Check 'C37 local commit kept'    'ours'  ((Get-Content "$sandbox\shared37.txt" -Raw).Trim())
+Check 'C37 alert names the file' 'True'  ([string]((Test-Path $alertFile) -and ((Get-Content $alertFile -Raw) -like '*shared37.txt*')))
+Check 'C37 alert shown on a later message' 'True' ([string]((Invoke-Hook 'hook_sync_alert.ps1' 'sid37') -like '*shared37.txt*'))
+
+Invoke-Git -C $sandbox fetch -q origin | Out-Null
+Invoke-Git -C $sandbox reset -q --hard origin/main | Out-Null
+# The sandbox's TEMP lives INSIDE the sandbox repo, so the Stop hook's `git add -A` committed the
+# demand file, and the reset just took it away with the local commit. Without it the Stop hook
+# exits before syncing and this case would measure nothing.
+Set-Content "$sandTmp\claude_demand_sid37.txt" "PROJ-AAAA`n0`n" -Encoding utf8
+Set-Content "$sandbox\worklogs\PROJ-AAAA\scratch38.txt" "work" -Encoding utf8
+Invoke-Hook 'hook_session_log.ps1' 'sid37' | Out-Null
+Check 'C38 successful push clears the alert' 'False' ([string](Test-Path $alertFile))
+Check 'C38 no alert, no output'              ''      (Invoke-Hook 'hook_sync_alert.ps1' 'sid37')
+
+Invoke-Git -C $sandbox remote set-url origin "${sandbox}_does_not_exist.git" | Out-Null
+Set-Content "$sandbox\worklogs\PROJ-AAAA\scratch39.txt" "work" -Encoding utf8
+Invoke-Hook 'hook_session_log.ps1' 'sid37' | Out-Null
+Check 'C39 unreachable remote raises no alert' 'False' ([string](Test-Path $alertFile))
+
+Invoke-Git -C $sandbox remote remove origin | Out-Null
+foreach ($d in @($remote, $other)) { if (Test-Path $d) { Remove-Item $d -Recurse -Force -EA SilentlyContinue } }
 
 # ---------------------------------------------------------------------------
 $env:WORKLOG_PATH = $null

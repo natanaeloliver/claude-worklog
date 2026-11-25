@@ -5,7 +5,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "powershell -NonInteractive -File hooks/windows/hook_context_inject.ps1"
+            "command": "powershell -NonInteractive -File hooks/windows/hook_context_inject.ps1",
+            "timeout": 90
+          },
+          {
+            "type": "command",
+            "command": "powershell -NonInteractive -File hooks/windows/hook_sync_alert.ps1"
           }
         ]
       }

@@ -64,10 +64,13 @@ if (-not $Global) {
     # point and records the ending -- without it, -Global mode leaks a demand file and an
     # active_demands.txt entry on every /exit, and a crash leaves nothing to resume from.
     $endHook    = "$worklogRoot\hooks\windows\hook_session_end.ps1"
+    # Shows the stuck-sync alert on every message (see scripts/sync_lib.ps1, Sync-Worklog).
+    $alertHook  = "$worklogRoot\hooks\windows\hook_sync_alert.ps1"
 
     $injectCmd = "powershell -NonInteractive -File `"$injectHook`""
     $stopCmd   = "powershell -NonInteractive -File `"$stopHook`""
     $endCmd    = "powershell -NonInteractive -File `"$endHook`""
+    $alertCmd  = "powershell -NonInteractive -File `"$alertHook`""
 
     if (Test-Path $claudeSettingsFile) {
         try {
@@ -88,7 +91,13 @@ if (-not $Global) {
     $settings.hooks | Add-Member -NotePropertyName UserPromptSubmit -NotePropertyValue @(
         [pscustomobject]@{
             hooks = @(
-                [pscustomobject]@{ type = "command"; command = $injectCmd }
+                # An explicit 90s: when the sync stamp is stale this hook runs a full commit ->
+                # pull --rebase -> push. Measured upstream over a VPN: ~4s per round trip to the
+                # remote, 3-4s just to start powershell with a profile, plus up to 10s waiting for
+                # the mutex. With no timeout set the hook was cut at 30s ("timed out after 30s. Its
+                # output was discarded"), which a slow network or a busy mutex was enough to reach.
+                [pscustomobject]@{ type = "command"; command = $injectCmd; timeout = 90 }
+                [pscustomobject]@{ type = "command"; command = $alertCmd }
             )
         }
     ) -Force

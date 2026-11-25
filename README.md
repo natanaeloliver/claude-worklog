@@ -55,13 +55,19 @@ The inject hook resolves which demand belongs to the session, in this order:
 1. the session's own demand file (survives restarting Claude in the same tab)
 2. the reservation bound to this window, made by `open-parallel.ps1` (see [Parallel
    Sessions](#parallel-sessions)), consumed once and then gone
-3. the legacy FIFO queue, kept only to drain a reservation still in flight from an older version;
+3. the first message, when it names exactly one existing demand folder (`Demand PROJ-123, ...`).
+   This is for sessions opened without `open-parallel.ps1` -- the desktop app, a `claude` typed by
+   hand -- which otherwise came up on the resume point even when the message said which demand it
+   was about. Two demands named, a ticket with no folder, or a bare number: the chain goes on as
+   before. Ticket-shaped words that are not demands (`UTF-8`, `ISO-8601`) do not count, because
+   only names with a folder under `worklogs/` are considered
+4. the legacy FIFO queue, kept only to drain a reservation still in flight from an older version;
    nothing writes to it any more
-4. `active_demands.txt` — first ticket that is neither claimed by another live session nor reserved
+5. `active_demands.txt` — first ticket that is neither claimed by another live session nor reserved
    for a window that has not sent its first message yet
-5. `last_demand.txt` — the resume point, if it is not already open elsewhere
+6. `last_demand.txt` — the resume point, if it is not already open elsewhere
 
-Step 5 is what makes the first session of the day open with context instead of stand-by:
+Step 6 is what makes the first session of the day open with context instead of stand-by:
 `active_demands.txt` is ephemeral by design ("who has a live session right now"), so without a
 separate resume point, ending the last session erased every trace of the demand.
 
@@ -153,6 +159,7 @@ claude-worklog/
 │   │   ├── hook_context_inject.ps1   # UserPromptSubmit hook
 │   │   ├── hook_session_log.ps1      # Stop hook
 │   │   ├── hook_session_end.ps1      # SessionEnd hook
+│   │   ├── hook_sync_alert.ps1       # UserPromptSubmit hook: stuck-sync alert, every message
 │   │   └── hook_stop_failure_log.ps1 # StopFailure hook (optional, measurement only)
 │   └── bash/                         # Bash hooks (PRs welcome)
 ├── scripts/
@@ -167,9 +174,9 @@ claude-worklog/
 │   ├── active_demands_lib.ps1        # Shared state read/write (self-healing + atomic)
 │   ├── session_lib.ps1               # Session identity/liveness + the /rename tab name
 │   ├── repos_lib.ps1                 # repos.conf read/write (paths + preferences)
-│   └── sync_lib.ps1                  # Which branch the hub syncs with (WORKLOG_BRANCH)
+│   └── sync_lib.ps1                  # Sync-Worklog (the one sync path) + WORKLOG_BRANCH
 ├── tests/
-│   └── test-demand-resolution.ps1    # 79 checks in an isolated sandbox
+│   └── test-demand-resolution.ps1    # 102 checks in an isolated sandbox
 ├── templates/
 │   ├── CONTEXT_template.md           # Demand context scaffold
 │   └── CLAUDE.md.template            # CLAUDE.md template for team repos
@@ -249,7 +256,9 @@ silently fall through to another session's demand. Pass `-name` and the folder i
 
 The new window's tab is renamed to the demand, by passing `/rename <ticket> <title>` as Claude's
 initial prompt — a local CLI command, so it costs no API turn. With parallel windows the tab title
-is the only thing that says which demand each one is serving.
+is the only thing that says which demand each one is serving, so it carries the full title from the
+H1 of `CONTEXT.md`, accents included (only quotes, `;` and control characters are dropped, and a
+title over 100 characters is cut at a word boundary).
 
 ### Recovering after a crash
 
@@ -276,14 +285,17 @@ walk off with the ticket.
 powershell -NoProfile -File tests\test-demand-resolution.ps1
 ```
 
-79 checks in a throwaway sandbox (`WORKLOG_PATH` and `TEMP` are redirected, so your real state is
+102 checks in a throwaway sandbox (`WORKLOG_PATH` and `TEMP` are redirected, so your real state is
 never touched): the demand resolution chain, the guard against reopening a demand that is already
 live, `Stop` refusing to log without a demand file, attribution by evidence, self-healing of a
 corrupted `active_demands.txt`, pruning of orphan entries, the window-bound reservation, session
 identity against a recycled PID, the per-turn commit message and sync stamp, `new-demand.ps1`
 leaving the resume point alone, ASCII-safe hook output, path resolution in `repos.conf`, the
-refusal to sync from a branch other than the configured one, and `active_demands.txt` keeping one
-ticket per line when a second session claims one.
+refusal to sync from a branch other than the configured one, `active_demands.txt` keeping one
+ticket per line when a second session claims one, the first message naming the demand, and the sync
+against a real bare remote (a new demand pushed over another session's uncommitted edit, the inject
+hook committing instead of stashing, a real conflict raising the alert and a successful push
+clearing it).
 Run it after changing any hook or script.
 
 Each known-bad case is paired with a positive control, so "fix everything by disabling the check"
@@ -304,6 +316,24 @@ frontend=C:\Users\yourname\Projects\my-frontend
 
 These repos appear in session logs and the day report — that's their only job. They're read
 via absolute path (`git diff`/`git log` against `$repoPath`), not opened as Claude sessions.
+
+### How the hub syncs, and the stuck-sync alert
+
+Every sync -- the `Stop` hook each turn, the inject hook after a pause longer than 90s, and
+`new-demand.ps1` -- goes through one function, `Sync-Worklog` in `scripts/sync_lib.ps1`: commit
+everything, then `pull --rebase`, then push, under a machine-wide mutex. It never stashes: parallel
+sessions share one working tree, and a stash takes the other sessions' uncommitted files off the
+disk while it runs.
+
+On a real conflict with the shared branch the rebase is aborted (never left stuck), the commit stays
+local, and an alert is written to `%TEMP%\claude_worklog_sync_alert.txt`. The `hook_sync_alert.ps1`
+hook then shows it on **every** message until a push succeeds, so nobody works a whole day on a
+machine whose commits are not reaching the team. A rebase that never started (network, VPN) is
+transient and raises no alert.
+
+The inject hook carries `"timeout": 90` in `settings.json`: with a stale sync stamp it does a full
+commit, pull and push, and over a slow VPN plus a busy mutex that passed the 30s at which it was
+being cut off, which discards its output.
 
 ### WORKLOG_BRANCH: which branch the hub syncs with
 

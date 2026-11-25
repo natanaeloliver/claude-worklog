@@ -95,21 +95,13 @@ function Test-SessionAlive {
 # Claude itself can execute a CLI built-in (there is no tool for it; anthropics/claude-code#33181
 # asks for that API). In those two cases the script prints the ready-made line and the step is human.
 #
-# Deliberately accent-free: the name crosses `wt` -> `powershell -Command` -> `claude`, and a
-# non-ASCII character on that path is read through the console code page and comes out mangled.
+# The FULL title, accents included. Cutting at the first subtitle separator left three windows of
+# the same area named alike ("PROJ-1 Billing", "PROJ-2 Billing"), which is exactly the information
+# missing with parallel sessions. Accents were dropped on the belief that `wt` -> `powershell
+# -Command` -> `claude` mangles them; measured upstream, the text arrives intact (the argument is
+# passed as UTF-16 by CreateProcess, no console code page on that path). Still dropped: quotes (the
+# name goes inside '...' in -Command), `;` (wt splits subcommands on it) and control characters.
 # ---------------------------------------------------------------------------------------------
-
-function Remove-Accents {
-    param([string]$Text)
-    if (-not $Text) { return '' }
-    $d = $Text.Normalize([System.Text.NormalizationForm]::FormD)
-    $sb = New-Object System.Text.StringBuilder
-    foreach ($c in $d.ToCharArray()) {
-        if ([System.Globalization.CharUnicodeInfo]::GetUnicodeCategory($c) -ne
-            [System.Globalization.UnicodeCategory]::NonSpacingMark) { [void]$sb.Append($c) }
-    }
-    return $sb.ToString().Normalize([System.Text.NormalizationForm]::FormC)
-}
 
 function Get-SessionName {
     <#
@@ -120,7 +112,7 @@ function Get-SessionName {
     param(
         [Parameter(Mandatory)][string]$Ticket,
         [string]$WorklogsDir,
-        [int]$MaxLen = 30
+        [int]$MaxLen = 100   # sanity ceiling; with the full title, cutting is the exception
     )
 
     $ticket = $Ticket.Trim()
@@ -145,14 +137,12 @@ function Get-SessionName {
     $t = $t -replace ([regex]::Escape($ticket) + '\b'), ''
     # separator between ticket and title: colon, hyphen or en/em dash, spaces on either side
     $t = $t -replace ('^\s*[:' + [char]0x2013 + [char]0x2014 + '\-]\s*'), ''
-    # cut at the first subtitle separator -- the short title is what fits in a tab
-    $t = ($t -split ('\s*[:,;|]\s*|\s+[' + [char]0x2013 + [char]0x2014 + ']\s+|\s+-\s+'))[0]
-
-    $t = (Remove-Accents $t).Trim()
-    # quoting: the name goes inside '...' in powershell's -Command; a quote would break the line
-    $t = $t -replace "['`"]", ''
-    # control/non-printable characters do not belong in a tab title
-    $t = ($t -replace '[^\x20-\x7E]', '').Trim()
+    $t = $t.Trim()
+    # quoting: the name goes inside '...' in powershell's -Command; a quote would break the line.
+    # `;` goes too: wt splits subcommands on it, and the full title can now carry one.
+    $t = $t -replace "['`";]", ''
+    # control characters do not belong in a tab title; accented letters do (see the header)
+    $t = ($t -replace '[\x00-\x1F\x7F]', '').Trim()
 
     if (-not $t) { return $ticket }
 

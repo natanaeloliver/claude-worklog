@@ -10,11 +10,13 @@
 # can return -1 even when Claude Code does send JSON over stdin on this host. Reading directly
 # with ReadToEnd() is the only reliable path.
 $sessionId = $null
+$prompt    = ''
 try {
     $stdinContent = [Console]::In.ReadToEnd()
     if ($stdinContent) {
         $hookInput = $stdinContent | ConvertFrom-Json
         $sessionId = $hookInput.session_id
+        if ($hookInput.prompt) { $prompt = [string]$hookInput.prompt }
     }
 } catch {}
 
@@ -50,11 +52,9 @@ New-Item -ItemType File -Path $activeFlag -Force | Out-Null
 
 # Sync the worklog with the team on EVERY turn, not only on the first message -- that keeps the lag
 # behind the shared branch down to one turn instead of one whole session, so mid-session edits start
-# from up-to-date content. Serialized by the global mutex (avoids an index.lock race between
-# parallel sessions); --autostash so a dirty tree does not block it; on conflict the rebase is
-# ABORTED (never leave one stuck, it breaks every later hook in the session); non-fatal throughout.
+# from up-to-date content. Non-fatal throughout.
 #
-# The pull is NOT unconditional. The previous turn's Stop hook already did commit -> pull --rebase
+# The sync is NOT unconditional. The previous turn's Stop hook already did commit -> pull --rebase
 # -> push and left a stamp; when the user replies straight away -- the normal case -- this would be
 # the SECOND round trip of the same conversation cycle, seconds after the first, both under the same
 # global mutex. With the stamp it only runs when there is real lag: a pause longer than the window
@@ -62,20 +62,18 @@ New-Item -ItemType File -Path $activeFlag -Force | Out-Null
 # This is NOT "pull only on the first message": that would undo the deliberate decision to sync every
 # turn. What was removed is the redundancy, not the per-turn sync.
 #
-# `| Out-Null` on the pull is load-bearing, not tidiness. `2>$null` silences stderr, but the DIFFSTAT
-# of a fast-forward goes to STDOUT -- the same stream this hook uses to deliver the additionalContext
-# JSON at the very end. The Claude Code harness caps hook stdout: past the cap it persists the whole
-# output to a file and injects only a ~2KB preview, which cuts off before the JSON. Nothing errors,
-# the hook still exits 0, and the session simply starts with no context. Measured upstream on
-# 2026-09-03: hook stdout of 19.8KB, ~18KB of it the diffstat of a 17-file fast-forward, with the
-# JSON on line 24 of the persisted file. $LASTEXITCODE is set by the native command and not by the
-# pipeline, so the rebase --abort guard below still works.
+# It goes through Sync-Worklog (scripts/sync_lib.ps1), the same function as the Stop hook: commit
+# everything, then pull --rebase, then push. This used to be a bare `pull --rebase --autostash`, and
+# the stash is the problem: parallel sessions share ONE working tree, so stashing took the OTHER
+# sessions' uncommitted files off the disk for a few seconds, under their feet. -Silent is
+# load-bearing (the diffstat of a fast-forward would land in this hook's stdout, which is the
+# additionalContext channel -- see the function's header).
 #
-# And nothing is pulled unless HEAD is the branch WORKLOG_BRANCH names (`main` by default) -- see
+# And nothing is synced unless HEAD is the branch WORKLOG_BRANCH names (`main` by default) -- see
 # scripts/sync_lib.ps1. A mismatch also silences the Stop hook's commit/push, so the session is told
 # about it once, in the warning slot at the bottom of this file: the failure mode being prevented is
 # a whole session's worth of work never being committed with nobody noticing.
-. "$worklogRoot\scripts\sync_lib.ps1"   # Get-SyncTarget (WORKLOG_BRANCH, and the refusal to sync from another branch)
+. "$worklogRoot\scripts\sync_lib.ps1"   # Get-SyncTarget / Sync-Worklog
 $syncTarget = Get-SyncTarget -RepoPath $worklogRoot
 $syncBranchWarning = $null
 if (-not $syncTarget.Matches) {
@@ -88,17 +86,7 @@ $syncWindowSeconds = 90
 $syncRecent = (Test-Path $syncStamp) -and
               (((Get-Date) - (Get-Item $syncStamp).LastWriteTime).TotalSeconds -lt $syncWindowSeconds)
 if ($syncTarget.Matches -and -not $syncRecent) {
-    $syncMutex = New-Object System.Threading.Mutex($false, "Global\ClaudeWorklogStateLock")
-    $syncOk = $false
-    try {
-        try { $syncOk = $syncMutex.WaitOne(10000) } catch [System.Threading.AbandonedMutexException] { $syncOk = $true }
-        git -C $worklogRoot pull --rebase --autostash origin $($syncTarget.Branch) 2>$null | Out-Null
-        if ($LASTEXITCODE -ne 0) { git -C $worklogRoot rebase --abort 2>$null | Out-Null }
-        Set-Content $syncStamp -Value (Get-Date -Format 'o') -Encoding utf8
-    } finally {
-        if ($syncOk) { $syncMutex.ReleaseMutex() }
-        $syncMutex.Dispose()
-    }
+    $null = Sync-Worklog -RepoPath $worklogRoot -Message "auto-commit on sync" -MutexTimeoutMs 10000 -Silent
 }
 
 # Re-injection guard: a marker less than 24h old means this is NOT the first message, so there is
@@ -163,8 +151,9 @@ $pendingFile = "$env:TEMP\claude_pending_open.txt"
 #
 # Until 2026-08-12 these blocks lived at the END of the hook, after the demand had already been
 # resolved and written. The effect: fallback 3 walked active_demands.txt BEFORE the prune, so a
-# residual entry left by a session that died without SessionEnd (the norm, not the exception --
-# anthropics/claude-code#70465) was still HANDED to the new session; and once handed, the session
+# residual entry left by a session that died without SessionEnd (a crash, a killed terminal; this
+# comment used to call it the norm, which a re-measurement refuted -- see hook_session_end.ps1) was
+# still HANDED to the new session; and once handed, the session
 # had a demand file with that ticket, which made the prune at the end of the SAME hook consider the
 # entry legitimate and keep it. The cleanup fixed the file for the sessions that came after, and
 # never for the one that inherited the residue.
@@ -262,6 +251,31 @@ if (-not $ticket -and $env:WORKLOG_DEMAND_TOKEN) {
         if ($candidate) { $candidate = $candidate.Trim() }
         Remove-Item $reservationFile -Force -EA SilentlyContinue
         if ($candidate -and (Test-Path "$worklogRoot\worklogs\$candidate")) { $ticket = $candidate }
+    }
+}
+
+# 1.7 THE FIRST MESSAGE NAMES THE DEMAND (ported from upstream, 2026-10-27 there). A session opened
+#     outside open-parallel.ps1 -- the desktop app, a `claude` typed by hand -- has no token, so it
+#     fell through to fallbacks 3/4 and got yesterday's demand even when the first message said which
+#     one it was about. Upstream measured the cost: the day's hours were logged on the wrong demand.
+#     Applies only when EXACTLY ONE distinct demand folder is named. It deliberately ignores another
+#     session's claim (the message is explicit intent); the conflict warning below still fires.
+#     Purely numeric tickets are left out: a bare number in a message is too ambiguous.
+#     Adapted, not copied: upstream matches one fixed ticket prefix and counts citations BEFORE
+#     checking folders. Here tickets are any `PREFIX-123` (the same shape active_demands_lib.ps1
+#     accepts), and that shape also matches ordinary words like UTF-8 or ISO-8601 -- so tokens are
+#     filtered to existing demand folders FIRST, and only then must exactly one remain. The folder's
+#     own name is used, so a ticket typed in lowercase still lands on the right demand.
+$demandOrigin = $null
+if (-not $ticket -and $prompt) {
+    $named = @([regex]::Matches($prompt, '(?<![A-Za-z0-9_-])[A-Za-z][A-Za-z0-9]*-\d+(?![A-Za-z0-9_])') | ForEach-Object {
+        # -Filter goes through the directory listing, so it returns the name as it is ON DISK;
+        # Get-Item would echo back the case that was typed.
+        @(Get-ChildItem "$worklogRoot\worklogs" -Directory -Filter $_.Value -EA SilentlyContinue) | ForEach-Object { $_.Name }
+    } | Select-Object -Unique)
+    if ($named.Count -eq 1) {
+        $ticket = $named[0]
+        $demandOrigin = "(demand resolved from the first message, which names only $ticket; if that is wrong: scripts\switch-demand.ps1)"
     }
 }
 
@@ -393,7 +407,7 @@ if (-not (Test-Path $contextFile)) { exit 0 }
 $context = Get-Content $contextFile -Raw -Encoding utf8
 $context = [regex]::Replace($context, '[\uD800-\uDFFF]', '')
 
-$additionalContext = "=== ACTIVE DEMAND: $ticket ===" + "`n`n" + $context
+$additionalContext = "=== ACTIVE DEMAND: $ticket ===" + "`n" + $(if ($demandOrigin) { "$demandOrigin`n" }) + "`n" + $context
 $warnings = @($syncBranchWarning, $conflictWarning) | Where-Object { $_ }
 if ($warnings.Count -gt 0) {
     $mandatory = "[MANDATORY INSTRUCTION: Report the warnings above on the first line of your response, before anything else, regardless of what the user asks.]"

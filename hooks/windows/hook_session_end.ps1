@@ -16,9 +16,17 @@
     ignored by the harness). Known Anthropic issues tracking this:
       - https://github.com/anthropics/claude-code/issues/63495 (closed) -- same exact symptom
         (fast hook, exit 0, "cancelled" anyway -- "pure display artifact")
-      - https://github.com/anthropics/claude-code/issues/70465 (open, Windows env like ours) --
-        explains the cause: "SessionEnd hooks are hard-killed on exit with no configurable grace
-        and no awaited teardown"
+      - https://github.com/anthropics/claude-code/issues/70465 (Windows env like ours) -- says
+        "SessionEnd hooks are hard-killed on exit with no configurable grace and no awaited
+        teardown". Closed on 2026-08-09 as not_planned by the inactivity bot, with no fix.
+    Re-measured upstream on 2026-09-14 (CLI 2.1.270), because the message had moved to another place
+    on screen: still an artifact. 76 of 76 endings recorded in the sessions-ended log left no residue
+    in %TEMP%, and this hook takes ~1.9s. What the CLI cancels is the WAIT, not the process: on
+    Windows the child powershell.exe does not die with its parent and finishes the work orphaned.
+    So "hard-killed" does not hold here, and leftover state is the exception, not the norm. The
+    move on screen tracks `tui: "fullscreen"` in ~/.claude/settings.json, a correlation the issue's
+    own author records. Do not read the message as a failure: what measures a real failure is the
+    missing line in logs/sessions_ended.jsonl.
     Called by the SessionEnd event configured in .claude/settings.json
 #>
 

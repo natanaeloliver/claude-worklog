@@ -99,14 +99,14 @@ Set-Content -Path $contextFile -Value $content -Encoding utf8
 
 # Sync to shared repository, and only from the branch WORKLOG_BRANCH names -- see scripts/sync_lib.ps1.
 # Off that branch the folder is still created; what is skipped is publishing it.
-. "$PSScriptRoot\sync_lib.ps1"   # Get-SyncTarget (WORKLOG_BRANCH, and the refusal to sync from another branch)
+# Through Sync-Worklog: commit everything -> pull --rebase -> push, under the global mutex. This
+# used to pull FIRST and outside the mutex, and with any uncommitted file from another session the
+# pull refused to start, so the new demand silently never left the machine.
+. "$PSScriptRoot\sync_lib.ps1"   # Get-SyncTarget / Sync-Worklog
 $syncTarget = Get-SyncTarget -RepoPath $worklogRoot
 if ($syncTarget.Matches) {
-    git -C $worklogRoot pull --rebase origin $($syncTarget.Branch)
-    if ($LASTEXITCODE -eq 0) {
-        git -C $worklogRoot add $demandDir
-        git -C $worklogRoot commit -m "demand: $ticket - $name"
-        git -C $worklogRoot push origin $($syncTarget.Branch)
+    if (-not (Sync-Worklog -RepoPath $worklogRoot -Message "demand: $ticket - $name")) {
+        Write-Host "WARNING: the demand was not pushed now; the next sync (Stop hook) sends it." -ForegroundColor Yellow
     }
 } else {
     $headName = if ($syncTarget.Head) { "'$($syncTarget.Head)'" } else { 'a detached HEAD' }

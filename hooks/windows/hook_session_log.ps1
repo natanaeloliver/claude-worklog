@@ -192,75 +192,16 @@ if ($allFiles.Count -gt 0) {
 }
 
 # Sync with the team on every Stop: local commit -> pull --rebase -> push.
-# It lives here (not in SessionEnd) because Stop fires every turn and is reliable; SessionEnd is
-# hard-killed on /exit (anthropics/claude-code#70465), so it was never a safe place for a git sync.
-# Commit everything before the pull -- prevents rebase failure from uncommitted files.
-# On conflict with a teammate (someone edited a file also modified here), ABORT the rebase and defer
-# the push to the next Stop -- never leave a rebase stuck, which breaks every subsequent hook in the
-# session.
+# It lives here (not in SessionEnd) because Stop fires every turn and is reliable, so it is the one
+# place where a turn's work is guaranteed to be committed.
 #
-# The WHOLE block runs under the global mutex (Global\ClaudeWorklogStateLock -- the same one used for
-# active_demands and for the inject hook's pull): several sessions on this machine share ONE working
-# tree, and two concurrent `git` processes on the same .git produce index.lock / rejected push /
-# stuck rebase. The mutex serializes add/commit/pull/push across sessions. High timeout (a push can
-# be slow); if it cannot acquire, proceed anyway -- better to sync without the lock than never.
-#
-# Nothing here runs unless HEAD is the branch WORKLOG_BRANCH names (`main` by default) -- see
-# scripts/sync_lib.ps1. The commit is skipped along with the push: the point of the variable is that
-# testing this tool must not drop auto-commits on a branch nobody asked for.
-. "$worklogRoot\scripts\sync_lib.ps1"   # Get-SyncTarget (WORKLOG_BRANCH, and the refusal to sync from another branch)
-$syncTarget = Get-SyncTarget -RepoPath $worklogRoot
-if (-not $syncTarget.Matches) { exit 0 }
-$syncBranch = $syncTarget.Branch
-
-$syncMutex = New-Object System.Threading.Mutex($false, "Global\ClaudeWorklogStateLock")
-$syncMutexAcquired = $false
-try {
-    try { $syncMutexAcquired = $syncMutex.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $syncMutexAcquired = $true }
-
-    Push-Location $worklogRoot
-    try {
-        $pending = @(git status --porcelain 2>$null | Where-Object { $_ })
-        if ($pending.Count -gt 0) {
-            # Strip the double quotes --porcelain wraps around names containing spaces: embedded in
-            # the commit message, PowerShell 5.1 mangled them while passing -m to the native git
-            # (message split -> "pathspec did not match" -> commit failed -> files stayed staged ->
-            # pull --rebase failed -> nothing was ever pushed). Writing the message to a file and
-            # using `git commit -F` removes the quoting problem entirely.
-            $list = ($pending | Select-Object -First 10 | ForEach-Object { $_.TrimStart() -replace '"', '' }) -join ', '
-            if ($pending.Count -gt 10) { $list += " ... and $($pending.Count - 10) more" }
-            git add -A
-            # The message used to say "on close", but this is the `Stop` hook -- it fires EVERY
-            # turn. The history filled up with several "on close" commits per day for the same
-            # demand, which makes auditing by commit harder (and hook_session_end.ps1 commits
-            # nothing, so the text described nobody's event). The "identify:" prefix went too: it
-            # was a leftover instruction, and the list already carries the `git status --porcelain`
-            # status code. Keep `[TICKET]` in the message: day-report.ps1 groups commits from the
-            # monitored repos by that token and uses it for the divergence marker.
-            $commitMsg = "auto-commit for turn [$ticket] - $list"
-            $msgFile = [System.IO.Path]::GetTempFileName()
-            [System.IO.File]::WriteAllText($msgFile, $commitMsg, (New-Object System.Text.UTF8Encoding $false))
-            git commit -F $msgFile
-            Remove-Item $msgFile -Force -ErrorAction SilentlyContinue
-        }
-
-        git pull --rebase origin $syncBranch
-        if ($LASTEXITCODE -eq 0) {
-            git push origin $syncBranch
-        } else {
-            git rebase --abort   # conflict with a teammate -- push waits for the next Stop
-        }
-
-        # Sync stamp. This block has just pulled from the remote; the NEXT turn's inject hook reads
-        # the stamp and skips its own pull when it is recent. Without it there were two round trips
-        # per conversation cycle, separated only by the time the user spent typing.
-        # It is per MACHINE, not per session: every session shares the same working tree, so a pull
-        # by any one of them updates the checkout for all.
-        Set-Content "$env:TEMP\claude_worklog_sync.stamp" -Value (Get-Date -Format 'o') -Encoding utf8
-    } finally {
-        Pop-Location
-    }
-} finally {
-    if ($syncMutexAcquired) { $syncMutex.ReleaseMutex() }
-    $syncMutex.Dispose()
-}
+# The sequence itself -- commit everything, pull --rebase, push, all under the global mutex, abort
+# the rebase on conflict and raise the per-message alert -- lives in scripts/sync_lib.ps1
+# (Sync-Worklog), the same function the inject hook and new-demand.ps1 call. It used to be inlined
+# here and in two other places, and the copies drifted (see the function's header).
+# Nothing is committed, pulled or pushed unless HEAD is the branch WORKLOG_BRANCH names (`main` by
+# default): testing this tool must not drop auto-commits on a branch nobody asked for.
+# Keep `[TICKET]` in the message: day-report.ps1 groups commits by that token. "for turn", not "on
+# close": this hook fires EVERY turn.
+. "$worklogRoot\scripts\sync_lib.ps1"   # Get-SyncTarget / Sync-Worklog
+$null = Sync-Worklog -RepoPath $worklogRoot -Message "auto-commit for turn [$ticket]"
