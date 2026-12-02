@@ -15,6 +15,17 @@
         ]
       }
     ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NonInteractive -File hooks/windows/hook_action_log.ps1"
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

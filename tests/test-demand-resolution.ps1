@@ -788,6 +788,64 @@ Invoke-Git -C $sandbox remote remove origin | Out-Null
 foreach ($d in @($remote, $other)) { if (Test-Path $d) { Remove-Item $d -Recurse -Force -EA SilentlyContinue } }
 
 # ---------------------------------------------------------------------------
+# C40/C41: the PostToolUse action log sees writes made through the shell. The command text only
+#      raises candidates; a candidate is logged only if the file exists and its mtime is recent.
+#      C40 -- one Bash command mixing a real append with four things that must NOT be logged: an old
+#             file named by `sed -i` (only mentioned, mtime old), a path in a variable, a target that
+#             does not exist, and /tmp. Exactly one line, for the appended file, with the session's
+#             demand. Then the controls for the other channels: the Write tool, a Git Bash /c/ path,
+#             a PowerShell Set-Content, and a heredoc that only MENTIONS open("old.md", "w").
+#      C41 -- day-report lists the logged file under its demand.
+# ---------------------------------------------------------------------------
+function Invoke-ToolHook {
+    param([string]$Sid, [string]$Tool, [hashtable]$ToolInput, [string]$Cwd)
+    $json = (@{ session_id = $Sid; tool_name = $Tool; tool_input = $ToolInput; cwd = $Cwd } | ConvertTo-Json -Compress -Depth 4)
+    $eap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $json | powershell.exe -NoProfile -NonInteractive -File "$real\hooks\windows\hook_action_log.ps1" 2>&1 | Out-Null }
+    finally { $ErrorActionPreference = $eap }
+}
+function Get-ActionLines {
+    $p = "$sandbox\logs\actions.jsonl"
+    if (-not (Test-Path $p)) { return @() }
+    return @(Get-Content $p -Encoding utf8 | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+}
+
+Remove-Item "$sandTmp\claude_*" -Force -EA SilentlyContinue
+Remove-Item "$sandbox\logs\actions.jsonl" -Force -EA SilentlyContinue
+$work40 = "$sandbox\work40"
+New-Item -ItemType Directory -Force -Path $work40 | Out-Null
+Set-Content "$sandTmp\claude_demand_sid40.txt" "PROJ-AAAA`n0`n" -Encoding utf8
+Set-Content "$work40\diary.md" "x" -Encoding utf8
+Set-Content "$work40\old.md" "x" -Encoding utf8
+(Get-Item "$work40\old.md").LastWriteTime = (Get-Date).AddHours(-2)
+
+Invoke-ToolHook 'sid40' 'Bash' @{ command = 'echo x >> diary.md; sed -i s/a/b/ old.md; tee $F.md; cp a.txt missing.md; cat > /tmp/z.md' } $work40
+$lines40 = @(Get-ActionLines)
+Check 'C40 shell write logged, exactly once' '1'         ([string]$lines40.Count)
+Check 'C40 it is the appended file'          'True'      ([string]($lines40.Count -eq 1 -and $lines40[0].file -like '*\work40\diary.md'))
+Check 'C40 carries the session demand'       'PROJ-AAAA' ([string]$lines40[0].ticket)
+
+Invoke-ToolHook 'sid40' 'Bash' @{ command = "cat <<'EOF'`nopen(""old.md"", ""w"")`nEOF" } $work40
+Check 'C40 a mere mention is not a write'    '1'         ([string]@(Get-ActionLines).Count)
+
+Set-Content "$work40\written.md" "x" -Encoding utf8
+Invoke-ToolHook 'sid40' 'Write' @{ file_path = "$work40\written.md"; content = 'x' } $work40
+Check 'C40 Write tool logged'                'True'      ([string](@(Get-ActionLines)[-1].file -like '*written.md'))
+
+$msys40 = '/' + $work40.Substring(0, 1).ToLower() + ($work40.Substring(2) -replace '\\', '/')
+Set-Content "$work40\msys.md" "x" -Encoding utf8
+Invoke-ToolHook 'sid40' 'Bash' @{ command = "echo y >> $msys40/msys.md" } 'C:\'
+Check 'C40 Git Bash /c/ path resolved'       'True'      ([string](@(Get-ActionLines)[-1].file -like '*\work40\msys.md'))
+
+Set-Content "$work40\ps.json" "{}" -Encoding utf8
+Invoke-ToolHook 'sid40' 'PowerShell' @{ command = "Set-Content -Path 'ps.json' -Value '{}'" } $work40
+Check 'C40 PowerShell Set-Content logged'    'True'      ([string](@(Get-ActionLines)[-1].file -like '*\work40\ps.json'))
+
+$out41 = & powershell.exe -NoProfile -NonInteractive -File "$real\scripts\day-report.ps1" 2>$null
+Check 'C41 day-report lists written files'   'True'      ([string](@($out41 | Where-Object { $_ -match '^\s+\[PROJ-AAAA\] 4 file' }).Count -eq 1))
+
+# ---------------------------------------------------------------------------
 $env:WORKLOG_PATH = $null
 $results | Format-Table -AutoSize
 $failed = @($results | Where-Object { $_.Status -eq 'FAIL' })

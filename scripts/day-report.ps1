@@ -263,6 +263,25 @@ if ($commitsNoTicket.Count -gt 0) {
 }
 Write-Host ""
 
+# Files written by sessions (hook_action_log.ps1). It says how much was touched, never whether the
+# session_log entry exists: that answer comes from the file itself, above.
+$actionsLog = "$worklogRoot\logs\actions.jsonl"
+if (Test-Path $actionsLog) {
+    $actions = @(Get-Content $actionsLog -Encoding utf8 -EA SilentlyContinue | ForEach-Object {
+        try { $_ | ConvertFrom-Json } catch {}
+    } | Where-Object { $_ -and ([string]$_.timestamp).StartsWith($Date) })
+    if ($actions.Count -gt 0) {
+        Write-Host "--- Files written in sessions (logs/actions.jsonl) ---" -ForegroundColor Yellow
+        foreach ($g in ($actions | Group-Object { if ($_.ticket) { $_.ticket } else { '(no demand)' } } | Sort-Object Name)) {
+            $unique = @($g.Group | ForEach-Object { $_.file } | Sort-Object -Unique)
+            Write-Host "  [$($g.Name)] $($unique.Count) file(s), $($g.Count) write(s)" -ForegroundColor DarkCyan
+            $unique | Select-Object -First 10 | ForEach-Object { Write-Host "    $_" }
+            if ($unique.Count -gt 10) { Write-Host "    ... and $($unique.Count - 10) more" -ForegroundColor DarkGray }
+        }
+        Write-Host ""
+    }
+}
+
 # Uncommitted files -- only when running for today
 if ($isToday) {
     Write-Host "--- Open (uncommitted) ---" -ForegroundColor Yellow

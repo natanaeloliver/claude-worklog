@@ -38,6 +38,9 @@ UserPromptSubmit hook (fires on first message)
 Stop hook (fires once per turn)
     └── records this demand's uncommitted files in session_log.md → git sync
 
+PostToolUse hook (fires after each Write/Edit/Bash/PowerShell call)
+    └── appends the files the call wrote to logs/actions.jsonl (shell writes included)
+
 SessionEnd hook (fires once, at the true /exit)
     └── clears session state → writes last_demand.txt (the resume point)
                              → appends one line to logs/sessions_ended.jsonl
@@ -75,6 +78,25 @@ Before resolving, the hook cleans up state left behind by sessions that ended wi
 orphan demand files, reservations older than 24h, and `active_demands.txt` entries with no session
 behind them at all. It runs **before** resolution on purpose. Running it afterwards fixed the file
 for the sessions that came next and never for the one that had just been handed the residue.
+
+### Which files a session wrote (the action log)
+
+`hook_action_log.ps1` (PostToolUse) appends one line per written file to `logs/actions.jsonl`, with
+the session's demand, and `day-report.ps1` lists them per demand. It watches `Bash` and `PowerShell`
+as well as `Write`/`Edit`, because auto mode prefers the shell for edits: `>>`, `sed -i`, `tee`,
+`cp`/`mv`, `Set-Content`/`Out-File`, `[IO.File]::WriteAllText` and `open(..., 'w')` in an inline
+script were all invisible to a tool-name matcher.
+
+For a shell command the text only raises candidates and the file system confirms them. A candidate
+is kept only if it has a known extension, is not under `/dev/` or `/tmp/`, holds no `$` (an
+unresolved variable), exists, and **its mtime changed in the last 90 seconds**. The last rule is what
+keeps a heredoc or an example that merely mentions `> notes.md` out of the log. Known gaps, on
+purpose: a path held in a variable, a relative path after a `cd` inside the same command, and
+`sed -i -e expr file`.
+
+The log measures **how much** was touched, never **whether** something was written. Anything that
+decides "was this file written today?" should read that file's mtime, which no write path can skip.
+No hook here decides anything from this log.
 
 ### Which work gets logged (attribution by evidence)
 
@@ -160,6 +182,7 @@ claude-worklog/
 │   │   ├── hook_session_log.ps1      # Stop hook
 │   │   ├── hook_session_end.ps1      # SessionEnd hook
 │   │   ├── hook_sync_alert.ps1       # UserPromptSubmit hook: stuck-sync alert, every message
+│   │   ├── hook_action_log.ps1       # PostToolUse hook: files written, shell writes included
 │   │   └── hook_stop_failure_log.ps1 # StopFailure hook (optional, measurement only)
 │   └── bash/                         # Bash hooks (PRs welcome)
 ├── scripts/
@@ -176,7 +199,7 @@ claude-worklog/
 │   ├── repos_lib.ps1                 # repos.conf read/write (paths + preferences)
 │   └── sync_lib.ps1                  # Sync-Worklog (the one sync path) + WORKLOG_BRANCH
 ├── tests/
-│   └── test-demand-resolution.ps1    # 102 checks in an isolated sandbox
+│   └── test-demand-resolution.ps1    # 110 checks in an isolated sandbox
 ├── templates/
 │   ├── CONTEXT_template.md           # Demand context scaffold
 │   └── CLAUDE.md.template            # CLAUDE.md template for team repos
@@ -285,7 +308,7 @@ walk off with the ticket.
 powershell -NoProfile -File tests\test-demand-resolution.ps1
 ```
 
-102 checks in a throwaway sandbox (`WORKLOG_PATH` and `TEMP` are redirected, so your real state is
+110 checks in a throwaway sandbox (`WORKLOG_PATH` and `TEMP` are redirected, so your real state is
 never touched): the demand resolution chain, the guard against reopening a demand that is already
 live, `Stop` refusing to log without a demand file, attribution by evidence, self-healing of a
 corrupted `active_demands.txt`, pruning of orphan entries, the window-bound reservation, session
@@ -295,7 +318,7 @@ refusal to sync from a branch other than the configured one, `active_demands.txt
 ticket per line when a second session claims one, the first message naming the demand, and the sync
 against a real bare remote (a new demand pushed over another session's uncommitted edit, the inject
 hook committing instead of stashing, a real conflict raising the alert and a successful push
-clearing it).
+clearing it), and the action log catching shell writes while dropping mere mentions by mtime.
 Run it after changing any hook or script.
 
 Each known-bad case is paired with a positive control, so "fix everything by disabling the check"

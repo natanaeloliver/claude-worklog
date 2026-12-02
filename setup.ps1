@@ -66,11 +66,14 @@ if (-not $Global) {
     $endHook    = "$worklogRoot\hooks\windows\hook_session_end.ps1"
     # Shows the stuck-sync alert on every message (see scripts/sync_lib.ps1, Sync-Worklog).
     $alertHook  = "$worklogRoot\hooks\windows\hook_sync_alert.ps1"
+    # Logs files written in the session, shell writes included (logs/actions.jsonl).
+    $actionHook = "$worklogRoot\hooks\windows\hook_action_log.ps1"
 
     $injectCmd = "powershell -NonInteractive -File `"$injectHook`""
     $stopCmd   = "powershell -NonInteractive -File `"$stopHook`""
     $endCmd    = "powershell -NonInteractive -File `"$endHook`""
     $alertCmd  = "powershell -NonInteractive -File `"$alertHook`""
+    $actionCmd = "powershell -NonInteractive -File `"$actionHook`""
 
     if (Test-Path $claudeSettingsFile) {
         try {
@@ -106,6 +109,15 @@ if (-not $Global) {
         [pscustomobject]@{
             hooks = @(
                 [pscustomobject]@{ type = "command"; command = $stopCmd }
+            )
+        }
+    ) -Force
+
+    $settings.hooks | Add-Member -NotePropertyName PostToolUse -NotePropertyValue @(
+        [pscustomobject]@{
+            matcher = "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell"
+            hooks   = @(
+                [pscustomobject]@{ type = "command"; command = $actionCmd }
             )
         }
     ) -Force
