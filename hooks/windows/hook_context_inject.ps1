@@ -405,6 +405,15 @@ $contextFile = "$worklogRoot\worklogs\$ticket\CONTEXT.md"
 if (-not (Test-Path $contextFile)) { exit 0 }
 
 $context = Get-Content $contextFile -Raw -Encoding utf8
+
+# Cross-demand knowledge: up to 5 active registry entries whose object this CONTEXT.md cites
+# (scripts/knowledge_lib.ps1). Any failure here leaves the block empty, never the injection.
+try {
+    . "$worklogRoot\scripts\knowledge_lib.ps1"
+    $knowledge = Get-KnowledgeBlock -RegistryPath "$worklogRoot\knowledge.md" -ContextText $context
+    if ($knowledge) { $context = $context.TrimEnd() + "`n`n" + $knowledge }
+} catch {}
+
 $context = [regex]::Replace($context, '[\uD800-\uDFFF]', '')
 
 $additionalContext = "=== ACTIVE DEMAND: $ticket ===" + "`n" + $(if ($demandOrigin) { "$demandOrigin`n" }) + "`n" + $context

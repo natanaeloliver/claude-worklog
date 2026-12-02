@@ -27,6 +27,7 @@ Copy-Item "$real\scripts\active_demands_lib.ps1" "$sandbox\scripts\"
 Copy-Item "$real\scripts\repos_lib.ps1" "$sandbox\scripts\"
 Copy-Item "$real\scripts\session_lib.ps1" "$sandbox\scripts\"
 Copy-Item "$real\scripts\sync_lib.ps1" "$sandbox\scripts\"
+Copy-Item "$real\scripts\knowledge_lib.ps1" "$sandbox\scripts\"
 # new-demand.ps1 scaffolds from the templates folder under $WORKLOG_PATH, so the sandbox needs it.
 New-Item -ItemType Directory -Force -Path "$sandbox\templates" | Out-Null
 Copy-Item "$real\templates\CONTEXT_template.md" "$sandbox\templates\"
@@ -844,6 +845,95 @@ Check 'C40 PowerShell Set-Content logged'    'True'      ([string](@(Get-ActionL
 
 $out41 = & powershell.exe -NoProfile -NonInteractive -File "$real\scripts\day-report.ps1" 2>$null
 Check 'C41 day-report lists written files'   'True'      ([string](@($out41 | Where-Object { $_ -match '^\s+\[PROJ-AAAA\] 4 file' }).Count -eq 1))
+
+# ---------------------------------------------------------------------------
+# C42-C45: the cross-demand knowledge registry (knowledge.md, scripts/knowledge_lib.ps1).
+#      C42 -- injection: only `active` entries whose object the CONTEXT.md cites by whole word, newest
+#             first. K-001 (in conflict), K-003 (superseded), K-005 (`fact_sales_monthly`, which must
+#             not match inside `fact_sales`) and a row inside a code fence stay out.
+#      C43 -- the cut at 5 counts by NUMBER (K-99 is older than K-100, though it sorts above it as a
+#             string), and a registry failure never costs the demand its context.
+#      C44 -- check: the duplicate-id gate (a fenced example sharing an id is not a duplicate) and the
+#             seeder regression (a case whose origin points at the wrong line is MISSED).
+#      C45 -- seed groups decisions by object across demands; closing wants a Knowledge line.
+# ---------------------------------------------------------------------------
+$nl = "`r`n"
+New-Item -ItemType Directory -Force -Path "$sandbox\worklogs\PROJ-8101", "$sandbox\worklogs\PROJ-8117", "$sandbox\worklogs\PROJ-8130" | Out-Null
+$tbl = "| Decision | Rationale | Date |$nl|---|---|---|$nl"
+Set-Content "$sandbox\worklogs\PROJ-8101\CONTEXT.md" ("# Demand PROJ-8101 - Customer panel$nl$nl## Technical Decisions$nl$nl$tbl" +
+    "| Active customer in ``dim_customer`` = bought in the last 12 months | asked | 2026-01-01 |$nl" +
+    "| Returns in ``fact_sales`` are negative in the return month | simpler | 2026-01-02 |") -Encoding utf8
+Set-Content "$sandbox\worklogs\PROJ-8117\CONTEXT.md" ("# Demand PROJ-8117 - Orders load$nl$nl## Decisions$nl$nl$tbl" +
+    "| Deduplicate ``orders_raw`` by ``order_id`` | incremental load | 2026-01-03 |$nl" +
+    "| Active customer in ``dim_customer`` = has a live contract | contract | 2026-01-04 |") -Encoding utf8
+Set-Content "$sandbox\worklogs\PROJ-8130\CONTEXT.md" ("# Demand PROJ-8130 - Returns adjustment$nl${nl}Reads ``fact_sales`` and ``orders_raw``.$nl$nl## Technical Decisions$nl$nl$tbl" +
+    "| Returns in ``fact_sales`` reduce the month of the original sale | accounting | 2026-01-05 |") -Encoding utf8
+$regHead = "| ID | Type | Object | Area | Rule | Origin | State | Destination |$nl|---|---|---|---|---|---|---|---|$nl"
+$regGood = $regHead +
+    "| K-001 | decision | ``dim_customer`` | Sales | Active customer decided two ways | PROJ-8101/CONTEXT.md:7; PROJ-8117/CONTEXT.md:8 | in conflict | |$nl" +
+    "| K-002 | pitfall | ``orders_raw`` | Sales | Dedupe by order_id | PROJ-8117/CONTEXT.md:7 | active | |$nl" +
+    "| K-003 | decision | ``fact_sales`` | Sales | Returns negative in the return month | PROJ-8101/CONTEXT.md:8 | superseded by K-004 | |$nl" +
+    "| K-004 | decision | ``fact_sales`` | Sales | Returns reduce the original month | PROJ-8130/CONTEXT.md:9 | active | |$nl" +
+    "| K-005 | lesson | ``fact_sales_monthly`` | Sales | Monthly closes on day 3 | PROJ-8130/session_log.md:4 | active | |$nl" +
+    "$nl~~~$nl| K-004 | decision | ``orders_raw`` | Sales | fenced example | x | active | |$nl~~~$nl"
+$registryPath = "$sandbox\knowledge.md"
+Set-Content $registryPath $regGood -Encoding utf8
+
+function Get-KnowledgeIds {
+    param([string]$Out)
+    $ctx = try { ($Out | ConvertFrom-Json).hookSpecificOutput.additionalContext } catch { '' }
+    return (@([regex]::Matches([string]$ctx, '(?m)^- (K-\d+) \[') | ForEach-Object { $_.Groups[1].Value }) -join ',')
+}
+
+Reset-State34
+$out42 = Invoke-Hook 'hook_context_inject.ps1' 'sid42' 'Demand PROJ-8130'
+Check 'C42 active entries cited, newest first' 'K-004,K-002' (Get-KnowledgeIds $out42)
+Check 'C42 fenced row not injected'            'False'       ([string]($out42 -like '*fenced example*'))
+Check 'C42 demand context still there'         'True'        ([string]($out42 -like '*Returns adjustment*'))
+
+Set-Content $registryPath ($regHead + ((99..104 | ForEach-Object { "| K-$_ | decision | ``fact_sales`` | Sales | rule $_ | x | active | |" }) -join $nl)) -Encoding utf8
+Reset-State34
+$out43 = Invoke-Hook 'hook_context_inject.ps1' 'sid43' 'Demand PROJ-8130'
+Check 'C43 cut at 5, ordered by number'        'K-104,K-103,K-102,K-101,K-100' (Get-KnowledgeIds $out43)
+Check 'C43 says how many were left out'        'True'        ([string]($out43 -like '*(+1 more in the registry)*'))
+
+$libCopy = Get-Content "$sandbox\scripts\knowledge_lib.ps1" -Raw
+Set-Content "$sandbox\scripts\knowledge_lib.ps1" "throw 'broken registry lib'" -Encoding utf8
+Reset-State34
+$out43b = Invoke-Hook 'hook_context_inject.ps1' 'sid43b' 'Demand PROJ-8130'
+Set-Content "$sandbox\scripts\knowledge_lib.ps1" $libCopy -Encoding utf8 -NoNewline
+Check 'C43 failing registry: context injected' 'True'        ([string]($out43b -like '*ACTIVE DEMAND: PROJ-8130*'))
+Check 'C43 failing registry: no block'         'False'       ([string]($out43b -like '*KNOWLEDGE REGISTRY*'))
+
+function Invoke-Knowledge {
+    $eap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $o = & powershell.exe -NoProfile -NonInteractive -File "$real\scripts\knowledge.ps1" @args 2>&1 }
+    finally { $ErrorActionPreference = $eap }
+    return [pscustomobject]@{ Exit = $LASTEXITCODE; Out = ((@($o) | ForEach-Object { "$_" }) -join "`n") }
+}
+
+Set-Content $registryPath $regGood -Encoding utf8
+$k44 = Invoke-Knowledge check
+Check 'C44 good registry passes'               '0'           ([string]$k44.Exit)
+Check 'C44 conflict case found by the seeder'  'True'        ([string]($k44.Out -match 'ok\s+K-001\s.*dim_customer'))
+Check 'C44 superseded pair checked together'   'True'        ([string]($k44.Out -match 'ok\s+K-004 \+ K-003\s.*fact_sales'))
+
+Set-Content $registryPath (($regGood -replace 'PROJ-8130/CONTEXT\.md:9', 'PROJ-8130/CONTEXT.md:3') +
+    "| K-002 | decision | ``x_y_z`` | V | minted twice | PROJ-8101/CONTEXT.md:7 | active | |$nl") -Encoding utf8
+$k44b = Invoke-Knowledge check
+Check 'C44 bad registry fails'                 '1'           ([string]$k44b.Exit)
+Check 'C44 duplicate id reported'              'True'        ([string]($k44b.Out -like '*ERROR K-002 appears 2 times*'))
+Check 'C44 wrong origin line is missed'        'True'        ([string]($k44b.Out -match 'MISSED\s+K-004 \+ K-003'))
+
+$k45 = Invoke-Knowledge seed
+Check 'C45 seed groups dim_customer'           'True'        ([string]($k45.Out -like '*=== dim_customer  (2 demands)*'))
+Check 'C45 seed groups fact_sales'             'True'        ([string]($k45.Out -like '*=== fact_sales  (2 demands)*'))
+Check 'C45 prose mention is not a decision'    'False'       ([string]($k45.Out -like '*=== orders_raw*'))
+
+Check 'C45 closing without the line warns'     '1'           ([string](Invoke-Knowledge closing -Ticket PROJ-8130).Exit)
+Set-Content "$sandbox\worklogs\PROJ-8130\session_log.md" "## $today test$nl${nl}Closed.${nl}Knowledge: none$nl" -Encoding utf8
+Check 'C45 closing with Knowledge: none'       '0'           ([string](Invoke-Knowledge closing -Ticket PROJ-8130).Exit)
 
 # ---------------------------------------------------------------------------
 $env:WORKLOG_PATH = $null

@@ -34,6 +34,7 @@ claude-worklog (this repo)
 
 UserPromptSubmit hook (fires on first message)
     └── resolves the demand → injects CONTEXT.md as context into the session
+                            → appends what other demands decided about the same objects
 
 Stop hook (fires once per turn)
     └── records this demand's uncommitted files in session_log.md → git sync
@@ -97,6 +98,33 @@ purpose: a path held in a variable, a relative path after a `cd` inside the same
 The log measures **how much** was touched, never **whether** something was written. Anything that
 decides "was this file written today?" should read that file's mtime, which no write path can skip.
 No hook here decides anything from this log.
+
+### Knowledge registry: decisions that outlive their demand
+
+A decision recorded in one demand's `CONTEXT.md` is invisible to the next demand about the same
+object, because nobody opens the old file at the moment of deciding. The result is the same rule
+decided again, sometimes differently. `knowledge.md` at the hub root is one table for what is worth
+carrying across demands; copy `templates/knowledge_template.md` to start it (the template documents
+the columns and states).
+
+- **Injection.** On the first message, the inject hook appends up to 5 `active` entries whose object
+  (the backticked name in the Object column) appears in the demand's `CONTEXT.md` as a whole word,
+  case-insensitive, newest id first, and says how many were left out. `in conflict`, `superseded by`
+  and `promoted` entries are not injected, nor are rows inside a code fence. Any failure in this
+  step leaves the block empty and the demand's context intact.
+- **Closing.** When a demand is closed, its session log declares `Knowledge: K-NNN` or
+  `Knowledge: none`. `.\scripts\knowledge.ps1 closing -Ticket PROJ-001` exits 1 when the line is
+  missing: writing `none` is a decision, leaving the line out is not.
+- **Seeder.** `.\scripts\knowledge.ps1 seed` reads the table rows under every decision heading of
+  every `CONTEXT.md`, groups them by the backticked technical names they cite (an underscore and 5+
+  characters, since a plain word would group everything) and prints the groups that span two or more
+  demands. It writes nothing; a person decides what enters the registry.
+- **Check.** `.\scripts\knowledge.ps1 check` exits 1 when two rows share an id (parallel sessions
+  minting "highest + 1" at the same time) or when a registry case whose origins sit in two or more
+  demands is no longer grouped together by the seeder. Run it before committing a registry change.
+
+Known limit: an object with a generic name (`sales`) matches almost any context and is useless as a
+key. Use the technical name.
 
 ### Which work gets logged (attribution by evidence)
 
@@ -194,14 +222,17 @@ claude-worklog/
 │   ├── day-report.ps1                # Daily activity summary
 │   ├── stopfailure-report.ps1        # Reads the StopFailure log, prints the verdict
 │   ├── repo-worktree.ps1             # Per-repo worktree preference (asked once)
+│   ├── knowledge.ps1                 # Knowledge registry: seed, check, closing
+│   ├── knowledge_lib.ps1             # Knowledge registry read + injection block
 │   ├── active_demands_lib.ps1        # Shared state read/write (self-healing + atomic)
 │   ├── session_lib.ps1               # Session identity/liveness + the /rename tab name
 │   ├── repos_lib.ps1                 # repos.conf read/write (paths + preferences)
 │   └── sync_lib.ps1                  # Sync-Worklog (the one sync path) + WORKLOG_BRANCH
 ├── tests/
-│   └── test-demand-resolution.ps1    # 110 checks in an isolated sandbox
+│   └── test-demand-resolution.ps1    # 128 checks in an isolated sandbox
 ├── templates/
 │   ├── CONTEXT_template.md           # Demand context scaffold
+│   ├── knowledge_template.md         # Starting point for knowledge.md
 │   └── CLAUDE.md.template            # CLAUDE.md template for team repos
 ├── examples/
 │   └── CONTEXT_example.md            # Example filled-in context
@@ -308,7 +339,7 @@ walk off with the ticket.
 powershell -NoProfile -File tests\test-demand-resolution.ps1
 ```
 
-110 checks in a throwaway sandbox (`WORKLOG_PATH` and `TEMP` are redirected, so your real state is
+128 checks in a throwaway sandbox (`WORKLOG_PATH` and `TEMP` are redirected, so your real state is
 never touched): the demand resolution chain, the guard against reopening a demand that is already
 live, `Stop` refusing to log without a demand file, attribution by evidence, self-healing of a
 corrupted `active_demands.txt`, pruning of orphan entries, the window-bound reservation, session
@@ -318,7 +349,8 @@ refusal to sync from a branch other than the configured one, `active_demands.txt
 ticket per line when a second session claims one, the first message naming the demand, and the sync
 against a real bare remote (a new demand pushed over another session's uncommitted edit, the inject
 hook committing instead of stashing, a real conflict raising the alert and a successful push
-clearing it), and the action log catching shell writes while dropping mere mentions by mtime.
+clearing it), the action log catching shell writes while dropping mere mentions by mtime, and the
+knowledge registry (injection rules, the duplicate-id gate, the seeder and its regression check).
 Run it after changing any hook or script.
 
 Each known-bad case is paired with a positive control, so "fix everything by disabling the check"

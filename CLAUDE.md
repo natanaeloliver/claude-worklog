@@ -91,6 +91,12 @@ Repos: repo1, repo2
 
 > If an entry already exists for today and the current user, **append** to it.
 
+### When a demand is closed
+
+Add `Knowledge: K-NNN` (the entries it added to `knowledge.md`) or `Knowledge: none` to the closing
+entry of its `session_log.md`, then run `scripts\knowledge.ps1 closing -Ticket <TICKET>`. If an entry
+was added, also run `scripts\knowledge.ps1 check`: parallel sessions can mint the same id.
+
 ### session_log.md — required detail level
 
 Each entry must cover:
