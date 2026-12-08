@@ -40,3 +40,7 @@ desktop.ini
 .vscode/settings.json
 *.swp
 *~
+
+# Office lock file (~$name.docx) left while a Word or Excel file under worklogs/ is open; the
+# sync's `git add -A` would commit it, and delete it in the next commit after the file closes.
+~$*
