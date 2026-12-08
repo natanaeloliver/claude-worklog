@@ -8,6 +8,13 @@ current_demand.txt
 # Repository configuration (per-user paths)
 repos.conf
 
+# Temporaries of the atomic write (Set-ActiveDemands in active_demands_lib.ps1, the repos.conf
+# writer in repos_lib.ps1): `<file>.tmp.<PID>`, renamed over the target on success. A process
+# killed between the write and the rename leaves the temporary behind, and the sync's `git add -A`
+# commits it. Seen in the source repository: at least 17 reached the history before this rule.
+active_demands.txt.tmp.*
+repos.conf.tmp.*
+
 # Local logs -- per-user, per-machine, and they hold local paths and session ids.
 # sessions_ended.jsonl feeds scripts/resume-sessions.ps1; stopfailure_events.jsonl feeds
 # scripts/stopfailure-report.ps1. Both are LOG, never state: nothing resolves a demand from them.
